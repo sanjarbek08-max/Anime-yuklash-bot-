@@ -19,6 +19,7 @@ import re
 import signal
 import sqlite3
 import time
+import traceback
 from urllib.parse import parse_qsl
 from datetime import datetime, timedelta, timezone
 
@@ -2000,11 +2001,24 @@ async def on_admin_cb(uid: int, msg: dict, data: str) -> None:
             except Exception as e:  # noqa: BLE001
                 await show(uid, mid, f"❌ Tiklab bo'lmadi: <code>{esc(str(e)[:100])}</code>", kb([[btn("🔙 Orqaga", "ad:bk")]]))
             else:
-                await backup_db(force=True, override=True)
-                await show(uid, mid, f"✅ Baza tiklandi va zaxira yangilandi. Yangi foydalanuvchilardan saqlandi: {added} ta. "
-                                     "Bot 10–30 soniyada o'zi qayta ishga tushadi, keyin /start yozing.")
-                await asyncio.sleep(1)
-                os._exit(1)
+                # zaxira doim tiklash o'qiydigan asosiy joyga (BACKUP_CHAT) yoziladi
+                ptr = int(get_set("bk_ptr", "0") or 0)
+                if ptr:
+                    await safe("deleteMessage", chat_id=BACKUP_CHAT, message_id=ptr)
+                set_set("backup_chat", "")
+                set_set("bk_ptr", "0")
+                ok = await backup_db(force=True, override=True)
+                txt = (f"✅ Baza tiklandi va zaxira yangilandi. Yangi foydalanuvchilardan saqlandi: {added} ta. "
+                       "Bot 10–30 soniyada o'zi qayta ishga tushadi, keyin /start yozing." if ok else
+                       f"⚠️ Baza tiklandi, lekin zaxira yuborilmadi: {esc(_bk_err)}. Qayta ishga tushirmadim, "
+                       "💾 Zaxira → 📤 Hozir zaxira olish ni bosing.")
+                try:
+                    await show(uid, mid, txt)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("tiklash xabari yuborilmadi: %r", e)
+                if ok:
+                    await asyncio.sleep(1)
+                    os._exit(1)
 
     elif sub == "bkn":
         ok = await backup_db(force=True)
@@ -2681,7 +2695,10 @@ async def handle_safe(u: dict) -> None:
         try:
             await handle_update(u)
         except Exception as e:  # noqa: BLE001
-            log.error("update xato: %r", e)
+            kind = next((k for k in u if k != "update_id"), "?")
+            fr = (u.get(kind) or {}).get("from") or {}
+            log.error("update xato: %r | tur=%s from=%s bot=%s | %s", e, kind, fr.get("id"), fr.get("is_bot"),
+                      traceback.format_exc().strip().splitlines()[-3:])
 
 
 # ---------- zaxira nusxa ----------
@@ -2794,6 +2811,24 @@ async def bk_restore_state(uid: int, msg: dict, st: dict) -> bool:
                kb([[btn("✅ Almashtirish + yangilarini saqlash", "ad:bkrm")],
                    [btn("⚠️ Faqat almashtirish", "ad:bkry")], [btn("❌ Yo'q", "ad:bk")]]))
     return True
+
+
+async def bk_verify_pointer() -> None:
+    """Zaxira boshqa chatga yozilsa, asosiy chatda ko'rsatkich qadalgan bo'lishi shart (qayta yonganda topish uchun)."""
+    cur = bk_chat()
+    if not BACKUP_ON or not BACKUP_CHAT or cur == BACKUP_CHAT:
+        return
+    try:
+        pm = (await tg("getChat", chat_id=BACKUP_CHAT)).get("pinned_message") or {}
+    except Exception:  # noqa: BLE001
+        return
+    if (pm.get("text") or "") == f"↪️ BACKUP→{cur}":
+        return
+    m = await safe("sendMessage", chat_id=BACKUP_CHAT, text=f"↪️ BACKUP→{cur}", disable_notification=True)
+    if m:
+        await safe("pinChatMessage", chat_id=BACKUP_CHAT, message_id=m["message_id"], disable_notification=True)
+        set_set("bk_ptr", str(m["message_id"]))
+        log.warning("zaxira ko'rsatkichi tiklandi -> %s", cur)
 
 
 async def keepalive() -> None:
@@ -3257,6 +3292,7 @@ async def main() -> None:
     for a in db.execute("SELECT user_id FROM admins").fetchall():
         ADMINS.add(a["user_id"])
     resume_jobs()
+    await bk_verify_pointer()
     log.info("Anime bot ishga tushdi: @%s | rejim: %s", BOT_USERNAME, "webhook" if WEBHOOK_MODE else "polling")
     if WEBHOOK_MODE:
         try:
