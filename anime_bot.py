@@ -74,19 +74,25 @@ def restore_db_from_telegram() -> None:
         return
     try:
         with httpx.Client(timeout=60) as c:
-            cid, doc = BACKUP_CHAT, None
-            for _ in range(3):
-                res = c.post(f"{API}/getChat", json={"chat_id": cid}).json().get("result") or {}
-                pm = res.get("pinned_message") or {}
-                txt = pm.get("text") or ""
-                if txt.startswith("↪️ BACKUP→"):
-                    cid = int(txt.split("→", 1)[1].strip())
-                    continue
-                doc = pm.get("document")
-                break
-            if not doc or doc.get("file_name") != BACKUP_NAME:
+            docs = []
+            for start in [BACKUP_CHAT] + [a for a in _adm_list if a != BACKUP_CHAT]:
+                cid, doc = start, None
+                for _ in range(3):
+                    res = c.post(f"{API}/getChat", json={"chat_id": cid}).json().get("result") or {}
+                    pm = res.get("pinned_message") or {}
+                    txt = pm.get("text") or ""
+                    if txt.startswith("↪️ BACKUP→"):
+                        cid = int(txt.split("→", 1)[1].strip())
+                        continue
+                    doc = pm.get("document")
+                    break
+                if doc and doc.get("file_name") == BACKUP_NAME:
+                    docs.append(doc)
+            if not docs:
                 logging.warning("Zaxira topilmadi - yangi baza yaratiladi")
                 return
+            doc = max(docs, key=lambda d: d.get("file_size") or 0)  # eng katta = eng to'liq baza
+            logging.warning("Zaxira nomzodlari (bayt): %s", [d.get("file_size") for d in docs])
             f = c.post(f"{API}/getFile", json={"file_id": doc["file_id"]}).json()
             data = c.get(f"{TG_HOST}/file/bot{BOT_TOKEN}/{f['result']['file_path']}").content
         with open(DB_PATH, "wb") as out:
@@ -1953,6 +1959,37 @@ async def on_admin_cb(uid: int, msg: dict, data: str) -> None:
         await show(uid, mid, (f"❌ {esc(err)}\n\n" if err else "✅ Zaxira joyi o'zgartirildi, birinchi nusxa yuborildi.\n\n")
                    + bk_text(), bk_kb())
 
+    elif sub == "bkr":
+        state[uid] = {"s": "bkres"}
+        await show(uid, mid, "📥 <b>Fayldan tiklash</b>\n\nEski <code>anime.db</code> faylini shu yerga <b>fayl</b> qilib yuboring. "
+                             "Almashtirishdan oldin ichidagi ma'lumot soni ko'rsatiladi va tasdiq so'raladi.",
+                   kb([[btn("❌ Bekor qilish", "ad:bk")]]))
+
+    elif sub == "bkf":
+        ok = await backup_db(force=True, override=True)
+        await show(uid, mid, ("✅ Zaxira yuborildi.\n\n" if ok else f"❌ Yuborib bo'lmadi: {esc(_bk_err)}\n\n")
+                   + bk_text(), bk_kb())
+
+    elif sub == "bkry":
+        path = _bk_pending.pop(uid, None)
+        if not path or not os.path.exists(path):
+            await show(uid, mid, "❌ Fayl topilmadi. Qaytadan yuboring.", kb([[btn("📥 Fayldan tiklash", "ad:bkr")]]))
+        else:
+            try:
+                db.commit()
+                src = sqlite3.connect(path)
+                src.backup(db)
+                src.close()
+                db.commit()
+            except Exception as e:  # noqa: BLE001
+                await show(uid, mid, f"❌ Tiklab bo'lmadi: <code>{esc(str(e)[:100])}</code>", kb([[btn("🔙 Orqaga", "ad:bk")]]))
+            else:
+                await backup_db(force=True, override=True)
+                await show(uid, mid, "✅ Baza tiklandi va zaxira yangilandi. Bot 10–30 soniyada o'zi qayta ishga tushadi, "
+                                     "keyin /start yozing.")
+                await asyncio.sleep(1)
+                os._exit(1)
+
     elif sub == "bkn":
         ok = await backup_db(force=True)
         await show(uid, mid, ("✅ Zaxira yuborildi.\n\n" if ok else f"❌ Yuborib bo'lmadi: {esc(_bk_err)}\n\n")
@@ -2260,6 +2297,9 @@ async def admin_state(uid: int, msg: dict) -> bool:
 
     if s == "cm":
         return await cm_state(uid, msg, st)
+
+    if s == "bkres":
+        return await bk_restore_state(uid, msg, st)
 
     if s in ("apidle", "apday", "apwin"):
         return await ap_state(uid, msg, st)
@@ -2640,8 +2680,13 @@ def bk_chat() -> int:
     return int(get_set("backup_chat", "") or BACKUP_CHAT)
 
 
-async def backup_db(force: bool = False) -> bool:
-    global _bk_changes, _bk_msg, _bk_msg_chat, _bk_err
+_bk_hist: list = []        # oxirgi zaxira xabarlari [(chat, xabar_id)]
+_bk_alert_ts = 0.0
+_bk_pending: dict = {}     # tiklash uchun kutilayotgan fayl {admin_id: yo'l}
+
+
+async def backup_db(force: bool = False, override: bool = False) -> bool:
+    global _bk_changes, _bk_msg, _bk_msg_chat, _bk_err, _bk_alert_ts
     chat = bk_chat()
     if not BACKUP_ON or not chat:
         _bk_err = "zaxira o'chirilgan"
@@ -2656,6 +2701,24 @@ async def backup_db(force: bool = False) -> bool:
         dst.close()
         with open(tmp, "rb") as f:
             data = f.read()
+        if not override:  # himoya: baza oldingi zaxiradan ancha kichik bo'lsa, eskisini buzmaymiz
+            psize = 0
+            try:
+                pd = ((await tg("getChat", chat_id=chat)).get("pinned_message") or {}).get("document") or {}
+                psize = pd.get("file_size") or 0
+            except Exception:  # noqa: BLE001
+                pass
+            if psize > 100_000 and len(data) < psize * 0.6:
+                _bk_err = f"baza ancha kichik ({len(data) // 1024} KB, oldingi zaxira {psize // 1024} KB)"
+                log.error("zaxira to'xtatildi: %s", _bk_err)
+                if MAIN_ADMIN and time.time() - _bk_alert_ts > 6 * 3600:
+                    _bk_alert_ts = time.time()
+                    await safe("sendMessage", chat_id=MAIN_ADMIN, parse_mode="HTML",
+                               text=f"⚠️ <b>Zaxira to'xtatildi</b>\n\nBaza oldingi zaxiradan ancha kichik "
+                                    f"({len(data) // 1024} KB, oldingisi {psize // 1024} KB). Ma'lumotlar yo'qolgan bo'lishi mumkin. "
+                                    "Eski zaxira joyida qoldi, buzilmadi.\n\nTiklash: 💾 Zaxira → 📥 Fayldan tiklash.",
+                               reply_markup=kb([[btn("💾 Zaxira", "ad:bk")]]))
+                return False
         r = await http.post(
             f"{API}/sendDocument",
             data={"chat_id": chat, "caption": "💾 anime.db zaxira (o'chirmang)", "disable_notification": "true"},
@@ -2667,16 +2730,61 @@ async def backup_db(force: bool = False) -> bool:
             raise RuntimeError(res.get("description"))
         mid = res["result"]["message_id"]
         await tg("pinChatMessage", chat_id=chat, message_id=mid, disable_notification=True)
-        if _bk_msg:
-            await safe("deleteMessage", chat_id=_bk_msg_chat, message_id=_bk_msg)
+        _bk_hist.append((chat, mid))
+        while len(_bk_hist) > 3:  # oxirgi 3 ta nusxa saqlanadi
+            c0, m0 = _bk_hist.pop(0)
+            await safe("deleteMessage", chat_id=c0, message_id=m0)
         _bk_msg, _bk_msg_chat = mid, chat
         _bk_changes = db.total_changes
+        _bk_err = ""
         log.info("Zaxira yuborildi (%d bayt)", len(data))
         return True
     except Exception as e:  # noqa: BLE001
         _bk_err = str(e)[:120]
         log.error("zaxira xato: %r", e)
         return False
+
+
+async def bk_restore_state(uid: int, msg: dict, st: dict) -> bool:
+    back = kb([[btn("❌ Bekor qilish", "ad:bk")]])
+    doc = msg.get("document")
+    if not doc or (doc.get("file_size") or 0) > 15_000_000:
+        await send(uid, "❌ <code>anime.db</code> faylini <b>fayl</b> qilib yuboring.", back)
+        return True
+    try:
+        f = await tg("getFile", file_id=doc["file_id"])
+        data = (await http.get(f"{TG_HOST}/file/bot{BOT_TOKEN}/{f['file_path']}", timeout=60)).content
+        path = DB_PATH + ".in"
+        with open(path, "wb") as fh:
+            fh.write(data)
+        src = sqlite3.connect(path)
+        if src.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("fayl buzilgan")
+        new = tuple(src.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("users", "anime", "episodes"))
+        src.close()
+    except Exception as e:  # noqa: BLE001
+        await send(uid, f"❌ Bu to'g'ri baza fayli emas: <code>{esc(str(e)[:100])}</code>", back)
+        return True
+    cur = tuple(db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("users", "anime", "episodes"))
+    state.pop(uid, None)
+    _bk_pending[uid] = path
+    await send(uid, f"📥 Yuklangan fayl: 👥 {new[0]} · 🎬 {new[1]} anime · 📺 {new[2]} qism ({len(data) // 1024} KB)\n"
+                    f"Hozirgi baza: 👥 {cur[0]} · 🎬 {cur[1]} anime · 📺 {cur[2]} qism\n\n"
+                    "⚠️ Hozirgi baza shu fayl bilan to'liq almashtiriladi. Davom etasizmi?",
+               kb([[btn("✅ Ha, almashtirish", "ad:bkry")], [btn("❌ Yo'q", "ad:bk")]]))
+    return True
+
+
+async def keepalive() -> None:
+    """Render bepul serveri 15 daqiqa jim tursa uxlab qoladi va qayta ishga tushganda baza tiklanadi. Shuni oldini oladi."""
+    if not WEBHOOK_MODE:
+        return
+    while True:
+        await asyncio.sleep(600)
+        try:
+            await http.get(f"{WEBHOOK_BASE}/health", timeout=20)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 async def bk_switch(new: int) -> str | None:
@@ -2688,6 +2796,9 @@ async def bk_switch(new: int) -> str | None:
     if not await backup_db(force=True):
         set_set("backup_chat", "" if old == BACKUP_CHAT else str(old))
         return f"Zaxira yuborilmadi ({_bk_err}). Tanlangan admin botda /start bosganmi?"
+    for c0, m0 in [h for h in _bk_hist if h[0] != new]:  # eski joydagi nusxalarni o'chiramiz
+        await safe("deleteMessage", chat_id=c0, message_id=m0)
+    _bk_hist[:] = [h for h in _bk_hist if h[0] == new]
     # boshlang'ich chatda ko'rsatkich qoldiramiz: server qayta ishga tushganda zaxirani shu orqali topadi
     ptr = int(get_set("bk_ptr", "0") or 0)
     if ptr:
@@ -2712,7 +2823,8 @@ def bk_text() -> str:
     lines = ["💾 <b>Zaxira</b>", "", "Bot bazasi (foydalanuvchilar, animelar, qismlar) Telegram'ga nusxalanadi, "
              "server yangilanganda shundan tiklanadi.", "", f"📍 Hozir: <b>{esc(bk_name(cur))}</b> <code>{cur}</code>",
              f"⏱ Odatda har {BACKUP_EVERY // 60} daqiqada; foydalanuvchi, anime, qism yoki kanal qo'shilsa 30 soniyada.", "",
-             "Boshqa adminni tanlasangiz, zaxira unga tushadi (u botda /start bosgan bo'lishi kerak)."]
+             "Boshqa adminni tanlasangiz, zaxira unga tushadi (u botda /start bosgan bo'lishi kerak).",
+             "🛡 Baza oldingi zaxiradan ancha kichik bo'lsa, bot uni yubormaydi (eski zaxira buzilmasligi uchun)."]
     if not BACKUP_ON:
         lines.append("\n⚠️ Zaxira hozir o'chiq (faqat Render/webhook rejimida yoqiladi).")
     return "\n".join(lines)
@@ -2722,7 +2834,10 @@ def bk_kb() -> dict:
     cur = bk_chat()
     rows = [[btn(("✅ " if a == cur else "👤 ") + bk_name(a) + (" (asosiy)" if a == MAIN_ADMIN else ""), f"ad:bks:{a}")]
             for a in sorted(ADMINS, key=lambda x: (x != MAIN_ADMIN, x))]
-    rows += [[btn("📤 Hozir zaxira olish", "ad:bkn")], [btn("🔙 Orqaga", "ad")]]
+    rows += [[btn("📤 Hozir zaxira olish", "ad:bkn")], [btn("📥 Fayldan tiklash", "ad:bkr")]]
+    if _bk_err.startswith("baza ancha"):
+        rows.append([btn("⚠️ Baribir yuborish (kichik baza)", "ad:bkf")])
+    rows.append([btn("🔙 Orqaga", "ad")])
     return kb(rows)
 
 
@@ -3127,7 +3242,7 @@ async def main() -> None:
             asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, lambda: asyncio.create_task(shutdown()))
         except NotImplementedError:
             pass
-        await asyncio.gather(serve_webhook(), backup_loop(), scheduler(), autoposter())
+        await asyncio.gather(serve_webhook(), backup_loop(), scheduler(), autoposter(), keepalive())
     else:
         await tg("deleteWebhook")
         await asyncio.gather(poll(), backup_loop(), scheduler(), autoposter())
