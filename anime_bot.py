@@ -1970,23 +1970,39 @@ async def on_admin_cb(uid: int, msg: dict, data: str) -> None:
         await show(uid, mid, ("✅ Zaxira yuborildi.\n\n" if ok else f"❌ Yuborib bo'lmadi: {esc(_bk_err)}\n\n")
                    + bk_text(), bk_kb())
 
-    elif sub == "bkry":
+    elif sub in ("bkry", "bkrm"):
         path = _bk_pending.pop(uid, None)
         if not path or not os.path.exists(path):
             await show(uid, mid, "❌ Fayl topilmadi. Qaytadan yuboring.", kb([[btn("📥 Fayldan tiklash", "ad:bkr")]]))
         else:
+            added = 0
             try:
                 db.commit()
+                snap = [dict(r) for r in db.execute("SELECT * FROM users")] if sub == "bkrm" else []
                 src = sqlite3.connect(path)
                 src.backup(db)
                 src.close()
+                db.commit()
+                cols = {r[1] for r in db.execute("PRAGMA table_info(users)")}
+                for u_ in snap:
+                    ex = db.execute("SELECT * FROM users WHERE user_id=?", (u_["user_id"],)).fetchone()
+                    use = [k for k in u_ if k in cols]
+                    if not ex:
+                        db.execute(f"INSERT INTO users({','.join(use)}) VALUES({','.join('?' * len(use))})", [u_[k] for k in use])
+                        added += 1
+                    else:
+                        if "phone" in cols and not (ex["phone"] or "") and (u_.get("phone") or ""):
+                            db.execute("UPDATE users SET phone=? WHERE user_id=?", (u_["phone"], u_["user_id"]))
+                        for k in ("blocked", "last_seen", "seen_at"):
+                            if k in cols and u_.get(k) is not None:
+                                db.execute(f"UPDATE users SET {k}=? WHERE user_id=?", (u_[k], u_["user_id"]))
                 db.commit()
             except Exception as e:  # noqa: BLE001
                 await show(uid, mid, f"❌ Tiklab bo'lmadi: <code>{esc(str(e)[:100])}</code>", kb([[btn("🔙 Orqaga", "ad:bk")]]))
             else:
                 await backup_db(force=True, override=True)
-                await show(uid, mid, "✅ Baza tiklandi va zaxira yangilandi. Bot 10–30 soniyada o'zi qayta ishga tushadi, "
-                                     "keyin /start yozing.")
+                await show(uid, mid, f"✅ Baza tiklandi va zaxira yangilandi. Yangi foydalanuvchilardan saqlandi: {added} ta. "
+                                     "Bot 10–30 soniyada o'zi qayta ishga tushadi, keyin /start yozing.")
                 await asyncio.sleep(1)
                 os._exit(1)
 
@@ -2761,17 +2777,22 @@ async def bk_restore_state(uid: int, msg: dict, st: dict) -> bool:
         if src.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
             raise ValueError("fayl buzilgan")
         new = tuple(src.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("users", "anime", "episodes"))
+        file_ids = {r[0] for r in src.execute("SELECT user_id FROM users")}
         src.close()
     except Exception as e:  # noqa: BLE001
         await send(uid, f"❌ Bu to'g'ri baza fayli emas: <code>{esc(str(e)[:100])}</code>", back)
         return True
     cur = tuple(db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("users", "anime", "episodes"))
+    extra = len({r[0] for r in db.execute("SELECT user_id FROM users")} - file_ids)
     state.pop(uid, None)
     _bk_pending[uid] = path
     await send(uid, f"📥 Yuklangan fayl: 👥 {new[0]} · 🎬 {new[1]} anime · 📺 {new[2]} qism ({len(data) // 1024} KB)\n"
                     f"Hozirgi baza: 👥 {cur[0]} · 🎬 {cur[1]} anime · 📺 {cur[2]} qism\n\n"
-                    "⚠️ Hozirgi baza shu fayl bilan to'liq almashtiriladi. Davom etasizmi?",
-               kb([[btn("✅ Ha, almashtirish", "ad:bkry")], [btn("❌ Yo'q", "ad:bk")]]))
+                    f"🆕 Fayldan keyin qo'shilgan yangi foydalanuvchilar: <b>{extra}</b>\n\n"
+                    "Baza shu fayl bilan almashtiriladi. «Yangilarini saqlab» tanlansa, yangi foydalanuvchilar (raqami, "
+                    "holati bilan) eski bazaga qo'shib qo'yiladi. Anime/qism va ularning baho, saqlashlari saqlanmaydi.",
+               kb([[btn("✅ Almashtirish + yangilarini saqlash", "ad:bkrm")],
+                   [btn("⚠️ Faqat almashtirish", "ad:bkry")], [btn("❌ Yo'q", "ad:bk")]]))
     return True
 
 
